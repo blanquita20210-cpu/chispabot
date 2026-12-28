@@ -9,7 +9,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
                            KeyboardButton, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
 
 logging.basicConfig(level=logging.INFO)
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_ID = int(os.getenv("7623745326", "0"))
 dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
 db: asyncpg.Pool = None
