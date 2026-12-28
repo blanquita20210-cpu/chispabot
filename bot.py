@@ -23,6 +23,8 @@ from telegram.ext import (
 )
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+# httpx registra la URL de cada peticion, y la URL de Telegram incluye el token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -50,14 +52,16 @@ MATCH_CHANCE = 0.6
 
 # user_data keys usados por usuario (Telegram ya aisla esto por chat):
 #   "idx"        -> indice del siguiente perfil a mostrar
-#   "matches"    -> lista de dicts {"profile": {...}, "messages": [...]}
-#   "chatting"   -> indice del match con el que se esta chateando (o None)
+#   "matches"    -> dict nombre -> {"profile": {...}, "messages": [...]}
+#   "chatting"   -> nombre del match con el que se esta chateando (o None)
+#   "blocked"    -> set de nombres bloqueados
 
 
 def get_state(context: ContextTypes.DEFAULT_TYPE):
     context.user_data.setdefault("idx", 0)
-    context.user_data.setdefault("matches", [])
+    context.user_data.setdefault("matches", {})
     context.user_data.setdefault("chatting", None)
+    context.user_data.setdefault("blocked", set())
     return context.user_data
 
 
@@ -74,6 +78,10 @@ def discover_keyboard():
 
 async def send_next_profile(chat_id, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(context)
+    # Saltar los perfiles que ya son match o estan bloqueados.
+    seen = state["blocked"] | set(state["matches"])
+    while state["idx"] < len(PROFILES) and PROFILES[state["idx"]]["name"] in seen:
+        state["idx"] += 1
     idx = state["idx"]
     if idx >= len(PROFILES):
         await context.bot.send_message(
@@ -99,6 +107,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Comandos:\n"
         "/descubrir - ver perfiles\n"
         "/matches - ver tus matches y chatear\n"
+        "/bloquear - bloquear a la persona del chat actual\n"
         "/salir - salir del chat actual",
         parse_mode="Markdown",
     )
@@ -108,6 +117,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_descubrir(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(context)
     state["chatting"] = None
+    if state["idx"] >= len(PROFILES):
+        state["idx"] = 0
     await send_next_profile(update.effective_chat.id, context)
 
 
@@ -118,8 +129,8 @@ async def cmd_matches(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("💌 Aún no tienes matches. Usa /descubrir para encontrar gente.")
         return
     buttons = [
-        [InlineKeyboardButton(f"{m['profile']['emoji']} {m['profile']['name']}", callback_data=f"open_{i}")]
-        for i, m in enumerate(matches)
+        [InlineKeyboardButton(f"{m['profile']['emoji']} {name}", callback_data=f"open_{name}")]
+        for name, m in matches.items()
     ]
     await update.message.reply_text("Tus matches:", reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -147,23 +158,25 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             profile = PROFILES[idx]
             if data == "swipe_like" and random.random() < MATCH_CHANCE:
                 match = {"profile": profile, "messages": []}
-                state["matches"].append(match)
-                m_idx = len(state["matches"]) - 1
+                state["matches"][profile["name"]] = match
                 await context.bot.send_message(
                     chat_id,
                     f"🎉 *¡Es un match!* Tú y {profile['name']} se gustaron mutuamente.",
                     parse_mode="Markdown",
                     reply_markup=InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("💬 Enviar mensaje", callback_data=f"open_{m_idx}")]]
+                        [[InlineKeyboardButton("💬 Enviar mensaje", callback_data=f"open_{profile['name']}")]]
                     ),
                 )
         state["idx"] += 1
         await send_next_profile(chat_id, context)
 
     elif data.startswith("open_"):
-        m_idx = int(data.split("_")[1])
-        state["chatting"] = m_idx
-        match = state["matches"][m_idx]
+        name = data.removeprefix("open_")
+        match = state["matches"].get(name)
+        if match is None:
+            await context.bot.send_message(chat_id, "Ese match ya no está disponible. Usa /matches.")
+            return
+        state["chatting"] = name
         history = "\n".join(
             f"{'Tú' if msg['from'] == 'me' else match['profile']['name']}: {msg['text']}"
             for msg in match["messages"]
@@ -176,27 +189,28 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("block_"):
-        m_idx = int(data.split("_")[1])
-        name = state["matches"][m_idx]["profile"]["name"]
-        del state["matches"][m_idx]
+        name = data.removeprefix("block_")
+        if name == "cancel":
+            await context.bot.send_message(chat_id, "No se bloqueó a nadie.")
+            return
+        if state["matches"].pop(name, None) is None:
+            await context.bot.send_message(chat_id, "Ese match ya no está disponible. Usa /matches.")
+            return
+        state["blocked"].add(name)
         state["chatting"] = None
         await context.bot.send_message(chat_id, f"🚫 Bloqueaste a {name}. Ya no podrá escribirte.")
-
-    elif data == "block_cancel":
-        await context.bot.send_message(chat_id, "No se bloqueó a nadie.")
 
 
 async def cmd_bloquear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(context)
-    m_idx = state["chatting"]
-    if m_idx is None:
+    name = state["chatting"]
+    if name is None:
         await update.message.reply_text("No estás en ningún chat. Usa /matches primero.")
         return
-    name = state["matches"][m_idx]["profile"]["name"]
     await update.message.reply_text(
         f"¿Seguro que quieres bloquear a {name}? No se le avisará.",
         reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🚫 Bloquear", callback_data=f"block_{m_idx}"),
+            [[InlineKeyboardButton("🚫 Bloquear", callback_data=f"block_{name}"),
               InlineKeyboardButton("Cancelar", callback_data="block_cancel")]]
         ),
     )
@@ -208,15 +222,17 @@ async def cmd_bloquear(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(context)
-    m_idx = state["chatting"]
-    if m_idx is None:
+    name = state["chatting"]
+    if name is None:
         await update.message.reply_text("Usa /descubrir para ver perfiles o /matches para chatear.")
         return
-    match = state["matches"][m_idx]
+    match = state["matches"][name]
     match["messages"].append({"from": "me", "text": update.message.text})
 
     async def reply_later():
         await asyncio.sleep(1.2)
+        if name in state["blocked"]:
+            return
         reply = random.choice(AUTO_REPLIES)
         match["messages"].append({"from": "them", "text": reply})
         await context.bot.send_message(update.effective_chat.id, f"{match['profile']['name']}: {reply}")
