@@ -1,98 +1,157 @@
 """
-Chispa Bot - una version de Tinder como bot de Telegram.
-Deslizar se simula con botones Like / Pasar. Al hacer match se puede
-chatear (con respuestas automaticas de ejemplo) y bloquear al match.
+Chispa Bot - citas tipo Tinder en Telegram, entre personas reales.
 
-Requiere: python-telegram-bot==21.* (pip install -r requirements.txt)
-Necesitas un token de bot (lo da @BotFather en Telegram, gratis).
+Cada usuario crea un perfil con foto, da Me gusta o Pasar, y cuando dos se
+gustan pueden chatear a traves del bot sin compartir su usuario de Telegram.
+
+Variables de entorno: TELEGRAM_BOT_TOKEN (de @BotFather) y DATABASE_URL (Postgres).
 """
 
 import logging
 import os
-import random
-import asyncio
+from html import escape
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import Forbidden
 from telegram.ext import (
     Application,
-    CommandHandler,
     CallbackQueryHandler,
-    MessageHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
+
+import db
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 # httpx registra la URL de cada peticion, y la URL de Telegram incluye el token.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Datos de ejemplo (puedes editar o ampliar esta lista con tus propios perfiles)
-# ---------------------------------------------------------------------------
-PROFILES = [
-    {"name": "Valentina", "age": 27, "bio": "Café por la mañana, salsa por la noche.", "emoji": "💃"},
-    {"name": "Mateo", "age": 30, "bio": "Ingeniero de día, baterista de noche.", "emoji": "🥁"},
-    {"name": "Camila", "age": 25, "bio": "Viajera empedernida, ya estuve en 20 países.", "emoji": "🌍"},
-    {"name": "Diego", "age": 29, "bio": "Cocino mejor de lo que bailo, lo prometo.", "emoji": "🍳"},
-    {"name": "Renata", "age": 26, "bio": "Perros, plantas y buenas series.", "emoji": "🌿"},
-    {"name": "Joaquín", "age": 31, "bio": "Surfista los fines de semana.", "emoji": "🏄"},
-    {"name": "Sofía", "age": 24, "bio": "Amante del arte y los museos gratis.", "emoji": "🎨"},
-]
-
-AUTO_REPLIES = [
-    "Jaja me gustó eso 😄",
-    "¿Y tú qué planes tienes para el finde?",
-    "Cuéntame más de ti",
-    "Qué buena onda, ¡sigamos hablando!",
-    "Jajaja cierto, totalmente de acuerdo",
-]
-
-MATCH_CHANCE = 0.6
-
-# user_data keys usados por usuario (Telegram ya aisla esto por chat):
-#   "idx"        -> indice del siguiente perfil a mostrar
-#   "matches"    -> dict nombre -> {"profile": {...}, "messages": [...]}
-#   "chatting"   -> nombre del match con el que se esta chateando (o None)
-#   "blocked"    -> set de nombres bloqueados
+GENDERS = {"m": "Mujer", "h": "Hombre"}
+LOOKING = {"m": "Mujeres", "h": "Hombres", "t": "Todos"}
 
 
-def get_state(context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.setdefault("idx", 0)
-    context.user_data.setdefault("matches", {})
-    context.user_data.setdefault("chatting", None)
-    context.user_data.setdefault("blocked", set())
-    return context.user_data
-
-
-def profile_card_text(profile: dict) -> str:
-    return f"{profile['emoji']} *{profile['name']}, {profile['age']}*\n{profile['bio']}"
-
-
-def discover_keyboard():
+def keyboard(*rows):
+    """keyboard([(texto, data), ...], ...)"""
     return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("❌ Pasar", callback_data="swipe_pass"),
-          InlineKeyboardButton("❤️ Me gusta", callback_data="swipe_like")]]
+        [[InlineKeyboardButton(text, callback_data=data) for text, data in row] for row in rows]
     )
 
 
-async def send_next_profile(chat_id, context: ContextTypes.DEFAULT_TYPE):
-    state = get_state(context)
-    # Saltar los perfiles que ya son match o estan bloqueados.
-    seen = state["blocked"] | set(state["matches"])
-    while state["idx"] < len(PROFILES) and PROFILES[state["idx"]]["name"] in seen:
-        state["idx"] += 1
-    idx = state["idx"]
-    if idx >= len(PROFILES):
-        await context.bot.send_message(
-            chat_id,
-            "✨ Eso es todo por ahora. Usa /descubrir para empezar de nuevo, o /matches para ver tus matches.",
-        )
+def card(user) -> str:
+    return f"<b>{escape(user['name'])}, {user['age']}</b>\n{escape(user['bio'])}"
+
+
+async def send(context, chat_id, text, **kwargs):
+    return await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, **kwargs)
+
+
+async def require_profile(user_id, context):
+    user = await db.get_user(user_id)
+    if not user:
+        await send(context, user_id, "Primero crea tu perfil con /start.")
+    return user
+
+
+# ---------------------------------------------------------------------------
+# Registro
+# ---------------------------------------------------------------------------
+
+async def start_signup(user_id, context):
+    context.user_data["signup"] = {"step": "name"}
+    await send(
+        context, user_id,
+        "👋 ¡Bienvenido a <b>Chispa</b>!\n\n"
+        "Es solo para mayores de 18 años. Tu nombre, edad, descripción y foto se mostrarán "
+        "a otras personas. Puedes borrar tu perfil cuando quieras con /borrar.\n\n"
+        "¿Cómo te llamas?",
+    )
+
+
+async def signup_text(user_id, text, context):
+    signup = context.user_data["signup"]
+    step, text = signup["step"], text.strip()
+    if step == "name":
+        if not 2 <= len(text) <= 40:
+            return await send(context, user_id, "Escribe un nombre de 2 a 40 letras.")
+        signup.update(name=text, step="age")
+        await send(context, user_id, "¿Cuántos años tienes?")
+    elif step == "age":
+        if not (text.isascii() and text.isdigit() and len(text) <= 3 and int(text) <= 100):
+            return await send(context, user_id, "Escribe tu edad en números.")
+        if int(text) < 18:
+            context.user_data.clear()
+            return await send(context, user_id, "Lo siento, Chispa es solo para mayores de 18 años.")
+        signup.update(age=int(text), step="gender")
+        await send(context, user_id, "¿Eres?",
+                   reply_markup=keyboard([(label, f"gender:{key}") for key, label in GENDERS.items()]))
+    elif step == "bio":
+        if not 1 <= len(text) <= 300:
+            return await send(context, user_id, "Escribe una descripción de hasta 300 letras.")
+        signup.update(bio=text, step="photo")
+        await send(context, user_id, "Por último, envíame una foto tuya 📷")
+    elif step == "photo":
+        await send(context, user_id, "Necesito una foto (envíala como foto, no como archivo).")
+    else:
+        await send(context, user_id, "Elige una de las opciones de arriba.")
+
+
+async def signup_choice(user_id, field, value, context):
+    signup = context.user_data.get("signup")
+    if not signup or signup["step"] != field:
         return
-    profile = PROFILES[idx]
-    await context.bot.send_message(
-        chat_id, profile_card_text(profile), parse_mode="Markdown", reply_markup=discover_keyboard()
+    if field == "gender" and value in GENDERS:
+        signup.update(gender=value, step="looking")
+        await send(context, user_id, "¿A quién quieres conocer?",
+                   reply_markup=keyboard([(label, f"looking:{key}") for key, label in LOOKING.items()]))
+    elif field == "looking" and value in LOOKING:
+        signup.update(looking=value, step="bio")
+        await send(context, user_id, "Cuéntame algo de ti en una o dos frases.")
+
+
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    signup = context.user_data.get("signup")
+    if not signup:
+        return await relay(update, context)
+    user_id = update.effective_user.id
+    if signup["step"] != "photo":
+        return await send(context, user_id, "Todavía no: responde primero la pregunta anterior.")
+    signup["photo_id"] = update.message.photo[-1].file_id
+    await db.save_user(user_id, signup)
+    del context.user_data["signup"]
+    await send(context, user_id, "✅ Perfil listo. Vamos a conocer gente.")
+    await show_next(user_id, context)
+
+
+# ---------------------------------------------------------------------------
+# Descubrir
+# ---------------------------------------------------------------------------
+
+async def show_next(user_id, context):
+    other = await db.next_candidate(user_id)
+    if not other:
+        return await send(
+            context, user_id,
+            "✨ No hay más perfiles por ahora. Vuelve más tarde con /descubrir.",
+        )
+    await context.bot.send_photo(
+        user_id, other["photo_id"], caption=card(other), parse_mode=ParseMode.HTML,
+        reply_markup=keyboard(
+            [("❌ Pasar", f"pass:{other['id']}"), ("❤️ Me gusta", f"like:{other['id']}")],
+            [("🚩 Reportar", f"report:{other['id']}")],
+        ),
     )
+
+
+async def announce_match(context, to_id, other):
+    try:
+        await send(context, to_id, f"🎉 <b>¡Es un match!</b> Tú y {escape(other['name'])} se gustaron.",
+                   reply_markup=keyboard([("💬 Enviar mensaje", f"open:{other['id']}")]))
+    except Forbidden:
+        await db.set_active(to_id, False)
 
 
 # ---------------------------------------------------------------------------
@@ -100,161 +159,207 @@ async def send_next_profile(chat_id, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    get_state(context)
-    await update.message.reply_text(
-        "👋 ¡Bienvenido a *Chispa*!\n\n"
-        "Te voy a mostrar perfiles uno por uno. Dale ❤️ Me gusta o ❌ Pasar.\n\n"
-        "Comandos:\n"
-        "/descubrir - ver perfiles\n"
-        "/matches - ver tus matches y chatear\n"
-        "/bloquear - bloquear a la persona del chat actual\n"
-        "/salir - salir del chat actual",
-        parse_mode="Markdown",
-    )
-    await send_next_profile(update.effective_chat.id, context)
+    user_id = update.effective_user.id
+    if not await db.get_user(user_id):
+        return await start_signup(user_id, context)
+    context.user_data.clear()
+    await db.set_active(user_id, True)
+    await send(context, user_id, "Hola de nuevo. /descubrir, /matches, /perfil")
+    await show_next(user_id, context)
 
 
 async def cmd_descubrir(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = get_state(context)
-    state["chatting"] = None
-    if state["idx"] >= len(PROFILES):
-        state["idx"] = 0
-    await send_next_profile(update.effective_chat.id, context)
+    user_id = update.effective_user.id
+    if await require_profile(user_id, context):
+        context.user_data.clear()
+        await db.set_chatting(user_id, None)
+        await db.set_active(user_id, True)
+        await show_next(user_id, context)
 
 
 async def cmd_matches(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = get_state(context)
-    matches = state["matches"]
-    if not matches:
-        await update.message.reply_text("💌 Aún no tienes matches. Usa /descubrir para encontrar gente.")
+    user_id = update.effective_user.id
+    if not await require_profile(user_id, context):
         return
-    buttons = [
-        [InlineKeyboardButton(f"{m['profile']['emoji']} {name}", callback_data=f"open_{name}")]
-        for name, m in matches.items()
-    ]
-    await update.message.reply_text("Tus matches:", reply_markup=InlineKeyboardMarkup(buttons))
+    found = await db.matches(user_id)
+    if not found:
+        return await send(context, user_id, "💌 Aún no tienes matches. Usa /descubrir.")
+    await send(context, user_id, "Tus matches:",
+               reply_markup=keyboard(*[[(f"{m['name']}, {m['age']}", f"open:{m['id']}")] for m in found]))
+
+
+async def cmd_perfil(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user = await require_profile(user_id, context)
+    if user:
+        await context.bot.send_photo(
+            user_id, user["photo_id"], parse_mode=ParseMode.HTML,
+            caption=f"{card(user)}\n\nBusco: {LOOKING[user['looking']]}",
+            reply_markup=keyboard([("✏️ Editar", "edit:me")]),
+        )
 
 
 async def cmd_salir(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = get_state(context)
-    state["chatting"] = None
-    await update.message.reply_text("Saliste del chat. Usa /matches o /descubrir.")
+    context.user_data.clear()
+    await db.set_chatting(update.effective_user.id, None)
+    await send(context, update.effective_user.id, "Listo. Usa /matches o /descubrir.")
+
+
+async def cmd_bloquear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user = await require_profile(user_id, context)
+    if not user:
+        return
+    other = user["chatting"] and await db.get_match(user_id, user["chatting"])
+    if not other:
+        return await send(context, user_id, "No estás en ningún chat. Usa /matches primero.")
+    name = escape(other["name"])
+    await send(context, user_id, f"¿Qué quieres hacer con {name}? No se le avisará.",
+               reply_markup=keyboard(
+                   [("🚫 Bloquear", f"block:{other['id']}"), ("🚩 Reportar", f"report:{other['id']}")],
+                   [("Cancelar", "cancel:x")],
+               ))
+
+
+async def cmd_borrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send(context, update.effective_user.id,
+               "¿Borrar tu perfil, likes y matches? No se puede deshacer.",
+               reply_markup=keyboard([("🗑️ Sí, borrar", "delete:me"), ("Cancelar", "cancel:x")]))
 
 
 # ---------------------------------------------------------------------------
-# Botones (callback_query)
+# Botones
 # ---------------------------------------------------------------------------
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    state = get_state(context)
-    data = query.data
-    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    action, _, value = query.data.partition(":")
 
-    if data in ("swipe_like", "swipe_pass"):
-        idx = state["idx"]
-        if idx < len(PROFILES):
-            profile = PROFILES[idx]
-            if data == "swipe_like" and random.random() < MATCH_CHANCE:
-                match = {"profile": profile, "messages": []}
-                state["matches"][profile["name"]] = match
-                await context.bot.send_message(
-                    chat_id,
-                    f"🎉 *¡Es un match!* Tú y {profile['name']} se gustaron mutuamente.",
-                    parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("💬 Enviar mensaje", callback_data=f"open_{profile['name']}")]]
-                    ),
-                )
-        state["idx"] += 1
-        await send_next_profile(chat_id, context)
+    if action in ("gender", "looking"):
+        return await signup_choice(user_id, action, value, context)
+    if action == "cancel":
+        return await send(context, user_id, "Cancelado.")
+    if action == "edit":
+        return await start_signup(user_id, context)
+    if action == "delete":
+        await db.delete_user(user_id)
+        context.user_data.clear()
+        return await send(context, user_id, "Tu perfil fue borrado. /start si quieres volver.")
 
-    elif data.startswith("open_"):
-        name = data.removeprefix("open_")
-        match = state["matches"].get(name)
-        if match is None:
-            await context.bot.send_message(chat_id, "Ese match ya no está disponible. Usa /matches.")
-            return
-        state["chatting"] = name
-        history = "\n".join(
-            f"{'Tú' if msg['from'] == 'me' else match['profile']['name']}: {msg['text']}"
-            for msg in match["messages"]
-        ) or "_Hiciste match. ¡Rompe el hielo!_"
-        await context.bot.send_message(
-            chat_id,
-            f"💬 Chat con {match['profile']['emoji']} *{match['profile']['name']}*\n\n{history}\n\n"
-            "Escribe tu mensaje, o usa /bloquear para bloquear, /salir para salir.",
-            parse_mode="Markdown",
-        )
-
-    elif data.startswith("block_"):
-        name = data.removeprefix("block_")
-        if name == "cancel":
-            await context.bot.send_message(chat_id, "No se bloqueó a nadie.")
-            return
-        if state["matches"].pop(name, None) is None:
-            await context.bot.send_message(chat_id, "Ese match ya no está disponible. Usa /matches.")
-            return
-        state["blocked"].add(name)
-        state["chatting"] = None
-        await context.bot.send_message(chat_id, f"🚫 Bloqueaste a {name}. Ya no podrá escribirte.")
-
-
-async def cmd_bloquear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = get_state(context)
-    name = state["chatting"]
-    if name is None:
-        await update.message.reply_text("No estás en ningún chat. Usa /matches primero.")
+    if action not in ("like", "pass", "open", "block", "report") or not value.isdigit():
+        return await send(context, user_id, "Ese botón ya no funciona. Usa /descubrir.")
+    me = await require_profile(user_id, context)
+    if not me:
         return
-    await update.message.reply_text(
-        f"¿Seguro que quieres bloquear a {name}? No se le avisará.",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🚫 Bloquear", callback_data=f"block_{name}"),
-              InlineKeyboardButton("Cancelar", callback_data="block_cancel")]]
-        ),
-    )
+    other_id = int(value)
+
+    if action in ("like", "pass"):
+        if await db.swipe(user_id, other_id, action == "like"):
+            await announce_match(context, user_id, await db.get_user(other_id))
+            await announce_match(context, other_id, me)
+        await show_next(user_id, context)
+    elif action == "open":
+        other = await db.get_match(user_id, other_id)
+        if not other:
+            return await send(context, user_id, "Ese match ya no está disponible. Usa /matches.")
+        await db.set_chatting(user_id, other_id)
+        await send(context, user_id,
+                   f"💬 Estás chateando con <b>{escape(other['name'])}</b>. Lo que escribas le llegará.\n"
+                   "/salir para salir, /bloquear para bloquear o reportar.")
+    elif action == "block":
+        await db.block(user_id, other_id)
+        await send(context, user_id, "🚫 Bloqueado. Ya no podrá escribirte.")
+    elif action == "report":
+        await db.report(user_id, other_id)
+        await send(context, user_id, "🚩 Reportado y bloqueado. Gracias por avisar.")
+        await show_next(user_id, context)
 
 
 # ---------------------------------------------------------------------------
-# Mensajes de texto normales -> se interpretan como mensajes de chat
+# Mensajes
 # ---------------------------------------------------------------------------
+
+async def relay(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Entrega un mensaje (texto, foto, audio o sticker) al match del chat actual."""
+    user_id = update.effective_user.id
+    me = await require_profile(user_id, context)
+    if not me:
+        return
+    other = me["chatting"] and await db.get_match(user_id, me["chatting"])
+    if not other:
+        return await send(context, user_id, "Usa /descubrir para ver perfiles o /matches para chatear.")
+
+    # Si la otra persona no esta en este chat, le damos un boton para responder.
+    reply = None if other["chatting"] == user_id else keyboard([("↩️ Responder", f"open:{user_id}")])
+    header = f"💬 <b>{escape(me['name'])}</b>"
+    message = update.message
+    try:
+        if message.text:
+            # Dos envios si no cabe en el limite de Telegram (4096).
+            if len(message.text) > 4000:
+                await send(context, other["id"], header)
+                await context.bot.send_message(other["id"], message.text, reply_markup=reply)
+            else:
+                await send(context, other["id"], f"{header}: {escape(message.text, quote=False)}",
+                           reply_markup=reply)
+        else:
+            await send(context, other["id"], header)
+            await context.bot.copy_message(other["id"], user_id, message.message_id, reply_markup=reply)
+    except Forbidden:
+        await db.set_active(other["id"], False)
+        await send(context, user_id, "No se pudo entregar: esa persona ya no usa el bot.")
+
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state = get_state(context)
-    name = state["chatting"]
-    if name is None:
-        await update.message.reply_text("Usa /descubrir para ver perfiles o /matches para chatear.")
-        return
-    match = state["matches"][name]
-    match["messages"].append({"from": "me", "text": update.message.text})
+    if context.user_data.get("signup"):
+        return await signup_text(update.effective_user.id, update.message.text, context)
+    await relay(update, context)
 
-    async def reply_later():
-        await asyncio.sleep(1.2)
-        if name in state["blocked"]:
-            return
-        reply = random.choice(AUTO_REPLIES)
-        match["messages"].append({"from": "them", "text": reply})
-        await context.bot.send_message(update.effective_chat.id, f"{match['profile']['name']}: {reply}")
 
-    context.application.create_task(reply_later())
+# ---------------------------------------------------------------------------
+
+async def post_init(app: Application):
+    await db.connect(os.environ["DATABASE_URL"])
+    await app.bot.set_my_commands([
+        BotCommand("descubrir", "Ver perfiles"),
+        BotCommand("matches", "Tus matches"),
+        BotCommand("perfil", "Ver o editar tu perfil"),
+        BotCommand("salir", "Salir del chat"),
+        BotCommand("bloquear", "Bloquear o reportar"),
+        BotCommand("borrar", "Borrar tu cuenta"),
+    ])
+
+
+async def post_shutdown(app: Application):
+    await db.close()
 
 
 def main():
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise SystemExit(
-            "Falta el token. Crea la variable de entorno TELEGRAM_BOT_TOKEN con el token que te dio @BotFather."
-        )
-    app = Application.builder().token(token).build()
+    missing = [v for v in ("TELEGRAM_BOT_TOKEN", "DATABASE_URL") if not os.environ.get(v)]
+    if missing:
+        raise SystemExit(f"Faltan variables de entorno: {', '.join(missing)}")
+    app = (
+        Application.builder()
+        .token(os.environ["TELEGRAM_BOT_TOKEN"])
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
 
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("descubrir", cmd_descubrir))
-    app.add_handler(CommandHandler("matches", cmd_matches))
-    app.add_handler(CommandHandler("salir", cmd_salir))
-    app.add_handler(CommandHandler("bloquear", cmd_bloquear))
+    private = filters.ChatType.PRIVATE
+    for name, handler in [
+        ("start", cmd_start), ("descubrir", cmd_descubrir), ("matches", cmd_matches),
+        ("perfil", cmd_perfil), ("salir", cmd_salir), ("bloquear", cmd_bloquear),
+        ("borrar", cmd_borrar),
+    ]:
+        app.add_handler(CommandHandler(name, handler, filters=private))
     app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    new = private & filters.UpdateType.MESSAGE
+    app.add_handler(MessageHandler(new & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(new & filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(new & (filters.VOICE | filters.Sticker.ALL), relay))
 
     log.info("Bot corriendo...")
     app.run_polling()
